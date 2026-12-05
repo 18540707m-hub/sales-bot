@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import hmac
+import json
 import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import FastAPI, HTTPException
+import httpx
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 DB_PATH = Path(os.environ.get("SALESBOT_DB_PATH", "data/salesbot.sqlite3"))
@@ -45,6 +49,19 @@ def initialize_database() -> None:
             )
             """
         )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS call_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lead_id INTEGER NOT NULL REFERENCES leads(id),
+                idempotency_key TEXT NOT NULL UNIQUE,
+                provider_call_id TEXT UNIQUE,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                response_json TEXT
+            )
+            """
+        )
 
 
 initialize_database()
@@ -64,6 +81,10 @@ class LeadInput(BaseModel):
         "reviewed_business_outreach",
     ] = "none"
     permission_evidence: str | None = Field(default=None, max_length=1000)
+
+
+class DialRequest(BaseModel):
+    confirm_call: bool = False
 
 
 class Lead(BaseModel):
@@ -197,4 +218,135 @@ def call_preview(lead_id: int) -> dict[str, object]:
             "If you'd prefer no further calls, tell me and I'll record that request."
         ),
         "dialing": "not configured",
+    }
+
+
+@app.get("/calls")
+def list_calls() -> list[dict[str, object]]:
+    with connect() as db:
+        rows = db.execute(
+            """
+            SELECT call_attempts.id, call_attempts.lead_id, leads.company,
+                   call_attempts.provider_call_id, call_attempts.status,
+                   call_attempts.created_at
+            FROM call_attempts
+            JOIN leads ON leads.id = call_attempts.lead_id
+            ORDER BY call_attempts.id DESC
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.post("/leads/{lead_id}/dial")
+def dial_lead(
+    lead_id: int,
+    request: DialRequest,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> dict[str, object]:
+    if not request.confirm_call:
+        raise HTTPException(status_code=400, detail="Set confirm_call=true to explicitly authorize this single call.")
+
+    admin_key = os.environ.get("SALESBOT_API_KEY", "")
+    if not admin_key or not x_api_key or not hmac.compare_digest(x_api_key, admin_key):
+        raise HTTPException(status_code=401, detail="A valid X-API-Key is required to initiate calls.")
+
+    if os.environ.get("CALLING_ENABLED", "").lower() != "true":
+        raise HTTPException(status_code=503, detail="Dialing is disabled. Set CALLING_ENABLED=true only after configuration review.")
+
+    lead = load_lead(lead_id)
+    preview = call_preview(lead_id)
+    if not preview["eligible"]:
+        raise HTTPException(status_code=409, detail=preview["reason"])
+
+    retell_key = os.environ.get("RETELL_API_KEY")
+    agent_id = os.environ.get("RETELL_AGENT_ID")
+    from_number = os.environ.get("RETELL_FROM_NUMBER")
+    if not retell_key or not agent_id or not from_number:
+        raise HTTPException(
+            status_code=503,
+            detail="Set RETELL_API_KEY, RETELL_AGENT_ID, and RETELL_FROM_NUMBER before dialing.",
+        )
+
+    request_key = str(uuid4())
+    created_at = datetime.now(ZoneInfo("UTC")).isoformat()
+    with connect() as db:
+        cursor = db.execute(
+            """
+            INSERT INTO call_attempts (lead_id, idempotency_key, status, created_at)
+            VALUES (?, ?, 'submitting', ?)
+            """,
+            (lead.id, request_key, created_at),
+        )
+        attempt_id = int(cursor.lastrowid)
+
+    payload = {
+        "from_number": from_number,
+        "to_number": lead.phone,
+        "override_agent_id": agent_id,
+        "idempotency_key": request_key,
+        "metadata": {
+            "lead_id": str(lead.id),
+            "company": lead.company,
+            "permission_basis": lead.permission_basis,
+        },
+        "retell_llm_dynamic_variables": {
+            "prospect_name": lead.name,
+            "prospect_company": lead.company,
+        },
+    }
+    try:
+        response = httpx.post(
+            "https://api.retellai.com/v2/create-phone-call",
+            headers={"Authorization": f"Bearer {retell_key}"},
+            json=payload,
+            timeout=20.0,
+        )
+    except httpx.TimeoutException as exc:
+        with connect() as db:
+            db.execute(
+                "UPDATE call_attempts SET status = 'unknown' WHERE id = ?",
+                (attempt_id,),
+            )
+        raise HTTPException(
+            status_code=504,
+            detail="The provider response timed out. Check the call log before retrying; the call may have started.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        with connect() as db:
+            db.execute(
+                "UPDATE call_attempts SET status = 'failed' WHERE id = ?",
+                (attempt_id,),
+            )
+        raise HTTPException(status_code=502, detail="Could not reach the voice provider.") from exc
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = {"provider_response": response.text[:1000]}
+
+    if response.is_error:
+        with connect() as db:
+            db.execute(
+                "UPDATE call_attempts SET status = 'failed', response_json = ? WHERE id = ?",
+                (json.dumps(body), attempt_id),
+            )
+        raise HTTPException(status_code=502, detail="The voice provider rejected the call request.")
+
+    provider_call_id = body.get("call_id")
+    status = body.get("call_status", "registered")
+    with connect() as db:
+        db.execute(
+            """
+            UPDATE call_attempts
+            SET provider_call_id = ?, status = ?, response_json = ?
+            WHERE id = ?
+            """,
+            (provider_call_id, status, json.dumps(body), attempt_id),
+        )
+
+    return {
+        "call_attempt_id": attempt_id,
+        "provider_call_id": provider_call_id,
+        "status": status,
+        "message": "Call request sent. No recording is initiated by this service.",
     }
